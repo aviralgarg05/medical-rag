@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+
+# Env
+.env
+.env.*
+.venv/
+venv/
+
+# Data
+vectorstore/
+.data/
+data/
+
+# OS
+.DS_Store
+
+# Editor/Tools
+.qodo/
+.vscode/
+.idea/
+.pytest_cache/
+*.log
+**/.ipynb_checkpoints/
