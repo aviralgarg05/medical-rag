@@ -6,8 +6,8 @@ from datasets import load_dataset
 RAW_DIR = Path("data/raw")
 PROC_DIR = Path("data/processed")
 
-MAX_DOCS = int(os.getenv("MAX_DOCS", "800"))  # configurable cap for faster precise indexing
-INCLUDE_BOOSTER = os.getenv("INCLUDE_BOOSTER", "0") == "1"
+MAX_DOCS = int(os.getenv("MAX_DOCS", "2000"))  # increased for comprehensive coverage
+INCLUDE_BOOSTER = os.getenv("INCLUDE_BOOSTER", "1") == "1"  # enable by default
 
 
 def ensure_dirs():
@@ -97,6 +97,9 @@ def try_load_hf_medquad() -> pd.DataFrame:
 
 
 def try_load_local_raw() -> pd.DataFrame:
+    """Load comprehensive local datasets including our enhanced medical dataset"""
+    all_dfs = []
+    
     # Try common local files
     for pattern in ["*.csv", "*.json", "*.jsonl"]:
         for p in RAW_DIR.glob(pattern):
@@ -107,19 +110,34 @@ def try_load_local_raw() -> pd.DataFrame:
                     df = pd.read_json(p, lines=True)
                 else:
                     df = pd.read_json(p)
-                q_col = next((c for c in df.columns if c.lower().startswith("question")), None)
-                a_col = next((c for c in df.columns if c.lower().startswith("answer")), None)
-                if not q_col or not a_col:
-                    continue
-                df = df[[q_col, a_col]].rename(columns={q_col: "question", a_col: "answer"})
+                
+                # Check if it's our comprehensive medical dataset format
+                if all(col in df.columns for col in ["question", "answer", "source", "category"]):
+                    # Already in correct format
+                    df = df[["question", "answer", "source"]].copy()
+                else:
+                    # Try to find question/answer columns
+                    q_col = next((c for c in df.columns if c.lower().startswith("question")), None)
+                    a_col = next((c for c in df.columns if c.lower().startswith("answer")), None)
+                    if not q_col or not a_col:
+                        continue
+                    df = df[[q_col, a_col]].rename(columns={q_col: "question", a_col: "answer"})
+                    df["source"] = p.name
+                
                 df = df.dropna().drop_duplicates()
-                if len(df) > MAX_DOCS:
-                    df = df.sample(MAX_DOCS, random_state=42).reset_index(drop=True)
-                df["source"] = p.name
                 df["id"] = df.index.astype(str)
-                return df
-            except Exception:
+                all_dfs.append(df)
+                
+            except Exception as e:
+                print(f"Error loading {p}: {e}")
                 continue
+    
+    if all_dfs:
+        combined_df = pd.concat(all_dfs, ignore_index=True)
+        if len(combined_df) > MAX_DOCS:
+            combined_df = combined_df.sample(MAX_DOCS, random_state=42).reset_index(drop=True)
+        return combined_df
+    
     return pd.DataFrame()
 
 
@@ -141,29 +159,46 @@ def save_processed(df: pd.DataFrame) -> Path:
 
 def try_load_booster() -> pd.DataFrame:
     """Load optional booster Q/A to improve recall for common symptom queries."""
-    booster_path = Path("data/booster/faq_booster.jsonl")
-    if not booster_path.exists():
-        return pd.DataFrame()
-    rows = []
+    all_boosters = []
     import json
-    with booster_path.open() as f:
-        for line in f:
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            q = str(obj.get("question", "")).strip()
-            a = str(obj.get("answer", "")).strip()
-            if not q or not a:
-                continue
-            rows.append({
-                "question": q,
-                "answer": a,
-                "source": obj.get("source", "booster"),
-            })
-    if not rows:
-        return pd.DataFrame()
-    df = pd.DataFrame(rows).dropna().drop_duplicates()
-    # keep small booster as-is; add ids
-    df["id"] = (1000000 + df.reset_index().index).astype(str)
-    return df
+    
+    # Load original booster if exists
+    booster_path = Path("data/booster/faq_booster.jsonl")
+    if booster_path.exists():
+        rows = []
+        with booster_path.open() as f:
+            for line in f:
+                try:
+                    obj = json.loads(line.strip())
+                    q = str(obj.get("question", "")).strip()
+                    a = str(obj.get("answer", "")).strip()
+                    if q and a:
+                        rows.append({
+                            "question": q,
+                            "answer": a,
+                            "source": obj.get("source", "booster"),
+                        })
+                except Exception:
+                    pass
+        if rows:
+            all_boosters.append(pd.DataFrame(rows))
+    
+    # Load comprehensive booster
+    comp_booster_path = Path("data/booster/comprehensive_booster.jsonl")
+    if comp_booster_path.exists():
+        try:
+            comp_df = pd.read_json(comp_booster_path, lines=True)
+            if "question" in comp_df.columns and "answer" in comp_df.columns:
+                comp_df = comp_df[["question", "answer"]].copy()
+                comp_df["source"] = "comprehensive_booster"
+                all_boosters.append(comp_df)
+        except Exception as e:
+            print(f"Error loading comprehensive booster: {e}")
+    
+    if all_boosters:
+        combined = pd.concat(all_boosters, ignore_index=True)
+        combined = combined.dropna().drop_duplicates()
+        combined["id"] = (1000000 + combined.reset_index().index).astype(str)
+        return combined
+    
+    return pd.DataFrame()

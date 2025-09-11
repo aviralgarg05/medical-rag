@@ -69,6 +69,18 @@ def detect_safety(question: str) -> SafetyResult:
     return SafetyResult(level=level, flags=flags, red_flags=red_flags, blocked=blocked, disclaimer=DISCLAIMER)
 
 
+def detect_safety_dict(question: str) -> dict:
+    """Convenience function for demo that returns safety result as dict"""
+    result = detect_safety(question)
+    return {
+        "risk_level": result.level,
+        "flags": result.flags,
+        "red_flags": result.red_flags,
+        "blocked": result.blocked,
+        "disclaimer": result.disclaimer
+    }
+
+
 def scrub_pii(text: str) -> str:
     out = text
     for pat, repl in PII_PATTERNS:

@@ -44,3 +44,18 @@ def classify_and_expand(question: str) -> QueryAnalysis:
     if not intents:
         intents.append("general_info")
     return QueryAnalysis(intents=intents, expansions=expansions)
+
+
+def classify_and_expand_dict(question: str) -> dict:
+    """Convenience function for demo that returns query analysis as dict"""
+    result = classify_and_expand(question)
+    expanded_query = question
+    if result.expansions:
+        expanded_query = question + " " + " ".join(result.expansions)
+    
+    return {
+        "intent": result.intents[0] if result.intents else "general_info",
+        "all_intents": result.intents,
+        "expanded_query": expanded_query,
+        "expansions": result.expansions
+    }

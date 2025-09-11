@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 @dataclass
-class Settings:
+class Config:
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
     gemini_embed_model: str = os.getenv("GEMINI_EMBED_MODEL", "text-embedding-004")
@@ -25,4 +25,8 @@ class Settings:
     enable_cross_encoder: str = os.getenv("ENABLE_CROSS_ENCODER", "1")
     bm25_cache_path: str = os.getenv("BM25_CACHE_PATH", "data/cache/bm25_cache.pkl")
 
-settings = Settings()
+# Keep backward compatibility
+settings = Config()
+
+# Default config instance
+config = Config()
