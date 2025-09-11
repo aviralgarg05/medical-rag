@@ -1,86 +1,107 @@
-# RAG-based Medical FAQ Chatbot (Gemini + LlamaIndex + Chroma)
+# Medical RAG Assistant (Gemini + LlamaIndex + Hybrid Retrieval)
 
-A Retrieval-Augmented Generation (RAG) chatbot that answers medical FAQ-style questions using a curated dataset and Google's Gemini models.
+A Retrieval-Augmented Generation assistant that answers general medical information questions using a curated FAQ dataset plus hybrid retrieval (dense + BM25 + fuzzy) and a safety layer.
 
-- Retriever: ChromaDB (local persistent)
-- Embeddings: Gemini text-embedding-004
-- LLM: Gemini 1.5 Flash (default)
-- Framework: LlamaIndex
-- UI: Streamlit and CLI
+> Educational use only. Not medical advice. Always consult a qualified healthcare professional.
 
-Important: This app is not medical advice. Always consult a licensed healthcare professional.
+## Key Features
+- Gemini LLM + Gemini embedding model via LlamaIndex
+- Hybrid retrieval: Dense vectors (Chroma) + BM25 + fuzzy similarity + reciprocal fusion
+- Query analysis & expansion (lightweight intent classifier)
+- Safety layer: heuristic risk detection (red flags, disallowed intents), disclaimer injection, PII scrubbing
+- Structured orchestration returning answer, citations, safety diagnostics, and debug metadata
+- Evaluation harness for retrieval recall proxy (`eval/retrieval_eval.py`)
+- Streamlit UI + CLI
 
-## Project structure
+## Project Structure
+```
+src/
+  rag_engine.py                # Original dense engine (retained)
+  orchestrator.py              # High-level hybrid orchestrator
+  architecture/
+    safety.py                  # Safety heuristics & disclaimer
+    query_classifier.py        # Intent classification & expansions
+    retrievers.py              # BM25 + fuzzy utilities
+  faq_datasets.py              # Dataset acquisition & normalization
+  ingest.py                    # Build processed JSONL + index
+app/
+  streamlit_app.py             # Updated UI using orchestrator
+  cli.py                       # CLI (can be adapted to orchestrator later)
+eval/
+  retrieval_eval.py            # Simple recall@k style evaluation
+```
 
-- `src/` — ingestion and core RAG logic
-- `app/` — Streamlit app and CLI
-- `data/raw/` — downloaded datasets
-- `data/processed/` — normalized FAQ JSONL
-- `vectorstore/` — ChromaDB persistent storage
-- `.env` — your secrets (not committed). See `.env.example`.
+## Environment Variables
+Copy `.env.example` to `.env`:
+```
+GEMINI_API_KEY=your_key
+GEMINI_MODEL=gemini-1.5-flash
+GEMINI_EMBED_MODEL=text-embedding-004
+CHROMA_DIR=vectorstore
+TOP_K=4
+SAFETY_MODE=on
+LOW_CONFIDENCE_THRESHOLD=0.25
+FUSION_BM25_WEIGHT=0.8
+FUSION_DENSE_WEIGHT=1.0
+FUSION_FUZZY_WEIGHT=0.6
+MAX_CONTEXT_TOKENS=4000
+```
 
-## Quick start
-
-1) Prerequisites
-- Python 3.10+
-- macOS or Linux recommended
-
-2) Setup environment
-- Create `.env` from example and add your Gemini API key
-
-3) Install deps and build the index
-- Install requirements
-- Run the ingestion script to download and index dataset
-
-4) Run UI
-- Streamlit app for chat
-
-5) Run CLI
-- Command-line interface for quick Q&A
-
-## Environment variables
-
-Copy `.env.example` to `.env` and fill values:
-
-- `GEMINI_API_KEY` — your Google Generative AI API key
-
-Note: Keep your key private. Don’t commit `.env`.
-
-## How to run (commands)
-
-Optional but recommended: create a virtual environment.
-
+## Quick Start
 ```bash
-# 1) Install dependencies
 pip install -r requirements.txt
-
-# 2) Set environment variables
-cp .env.example .env
-# edit .env and add your actual GEMINI_API_KEY
-
-# 3) Build the index (downloads dataset, preprocesses, embeds, persists to Chroma)
-python src/ingest.py
-
-# 4a) Launch Streamlit UI
+cp .env.example .env  # add GEMINI_API_KEY
+python src/ingest.py  # generate processed data + populate vector store
 streamlit run app/streamlit_app.py
+```
 
-# 4b) Or use the CLI
+CLI (dense engine version):
+```bash
 python app/cli.py --query "What are the early symptoms of diabetes?"
 ```
 
-## Design choices
+## Orchestration Flow
+1. Query safety & intent classification (`safety.detect_safety`, `query_classifier.classify_and_expand`).
+2. Query expansion appended as lightweight hints.
+3. Dense retrieval via existing `RAGEngine` (Gemini embeddings + Chroma).
+4. BM25 + fuzzy retrieval over normalized QA corpus.
+5. Fusion & scoring → context selection.
+6. Constrained generation prompt (no fabrication / cite only context).
+7. Safety post-processing: risk messaging, blocking if disallowed, disclaimer appended.
+8. PII scrubbing (basic regex) before returning.
 
-- Dataset: Use a MedQuAD-based QA dataset via Hugging Face for open, no-login access. The ingestion script gracefully falls back if the primary dataset is unavailable.
-- RAG framework: LlamaIndex offers clean abstractions and battle-tested integrations (Gemini, Chroma). We pair it with Chroma for a simple, fast local vector store.
-- Prompting: A concise, citation-focused prompt with a medical disclaimer.
-- UI: Streamlit for quick iteration and demo, plus a minimal CLI.
+Returned object (Streamlit uses):
+```
+{
+  answer: str,
+  citations: [ {source, score, methods, snippet} ],
+  safety: { level, flags, red_flags, blocked },
+  debug: { intents, expansions, dense_used, merged_candidates }
+}
+```
 
-## Notes and disclaimers
+## Evaluation Harness
+Run a lightweight retrieval evaluation (token-overlap proxy):
+```bash
+python eval/retrieval_eval.py
+```
+Outputs recall-like metrics comparing dense vs hybrid across k in `[1,3,5,8]`.
 
-- This tool is for educational purposes only and does not provide medical advice.
-- Responses may be inaccurate or incomplete. Consult a qualified healthcare professional for medical guidance.
+## Safety & Limitations
+- Heuristic only; not a diagnostic system.
+- High-risk / red-flag queries prompt caution and generalized guidance.
+- For personal, emergency, dosage, or diagnostic requests the assistant refuses specifics.
+- Expand with medical taxonomy / professional review before production.
+
+## Extending
+- Add new corpora: create loader → output normalized `question/answer/source/id` lines into `data/processed/faq.jsonl` (or augment pipeline).
+- Add advanced reranker: integrate a cross-encoder and blend scores before final context selection.
+- Improve safety: plug in a classifier (e.g., lightweight transformer) replacing regex lists.
 
 ## Troubleshooting
+- Rebuild index: Use sidebar buttons or delete `vectorstore/` then run `src/ingest.py`.
+- Dimension mismatch: Clear `vectorstore/` and re-run ingestion.
+- Slow first query: warms up models and loads BM25 structure.
 
-- If ingestion fails to download the dataset, check your network and try again. You can also place a CSV/JSON of FAQs into `data/raw/` and re-run `src/ingest.py`.
-- If Chroma reports dimension mismatch errors, clear `vectorstore/` and re-run `src/ingest.py` to rebuild with consistent embeddings.
+## Disclaimer
+This application provides general educational medical information only. It does not replace professional medical advice, diagnosis, or treatment. Always consult a qualified healthcare provider for questions about a medical condition or emergency.
