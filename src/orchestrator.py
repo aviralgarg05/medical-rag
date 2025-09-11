@@ -1,17 +1,13 @@
 """High-level Medical RAG Orchestrator combining query analysis, hybrid retrieval, safety, and answer generation."""
 from __future__ import annotations
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 import json
+import time
 from pathlib import Path
 
-from src.rag_engine import RAGEngine  # reuse existing vector setup
-from src.architecture.query_classifier import classify_and_expand
-from src.architecture.safety import detect_safety, apply_safety, scrub_pii
-from src.architecture.retrievers import BM25Retriever, fuzzy_score
-from sentence_transformers import CrossEncoder
-
 from src.config import settings
+from src.intelligent_cache import query_cache, component_cache
 
 @dataclass
 class OrchestratorResult:
@@ -23,149 +19,507 @@ class OrchestratorResult:
 
 class MedicalRAGOrchestrator:
     def __init__(self):
-        self.engine = RAGEngine()
+        # Lazy loading - initialize only basic state
+        self._engine: Optional[Any] = None
         self._bm25_ready = False
-        self._bm25 = None
+        self._bm25: Optional[Any] = None
         self._raw_texts: List[str] = []
         self._sources: List[str] = []
-        self._cross: CrossEncoder | None = None
-        if settings.enable_cross_encoder == "1":
-            try:
-                self._cross = CrossEncoder(settings.cross_encoder_model, trust_remote_code=True)
-            except Exception:
-                self._cross = None
+        self._cross: Optional[Any] = None
+        self._cross_loaded = False
+        self._prewarmed = False
+    
+    def prewarm_components(self):
+        """Pre-warm components for faster first query."""
+        if self._prewarmed:
+            return
+        
+        print("Pre-warming components for faster responses...")
+        start_time = time.time()
+        
+        # Pre-warm embedding model with dedicated method
+        try:
+            self.engine.warmup_embedding_model()
+        except Exception as e:
+            print(f"Warning: Could not pre-warm embedding model: {e}")
+        
+        # Pre-warm BM25
+        self._ensure_bm25()
+        
+        # Pre-warm cross-encoder if enabled
+        self._get_cross_encoder()
+        
+        self._prewarmed = True
+        warmup_time = time.time() - start_time
+        print(f"Components pre-warmed in {warmup_time:.3f}s")
+    
+    @property
+    def engine(self):
+        """Lazy load the RAG engine only when needed."""
+        if self._engine is None:
+            from src.rag_engine import RAGEngine
+            self._engine = RAGEngine()
+        return self._engine
+    
+    def _get_cross_encoder(self):
+        """Lazy load cross encoder with caching."""
+        if not self._cross_loaded:
+            self._cross_loaded = True
+            if settings.enable_cross_encoder == "1":
+                try:
+                    def load_cross_encoder():
+                        from sentence_transformers import CrossEncoder
+                        return CrossEncoder(settings.cross_encoder_model, trust_remote_code=True)
+                    
+                    self._cross = component_cache.get_or_load("cross_encoder", load_cross_encoder)
+                except Exception:
+                    self._cross = None
+        return self._cross
 
     def _ensure_bm25(self):
+        """Ensure BM25 is loaded with component caching."""
         if self._bm25_ready:
             return
+        
         proc_path = Path("data/processed/faq.jsonl")
         if not proc_path.exists():
             self._bm25_ready = True
             return
-        cache_path = Path(settings.bm25_cache_path)
-        texts: List[str] = []
-        sources: List[str] = []
-        loaded = False
-        if cache_path.exists():
-            try:
-                import pickle
-                with cache_path.open("rb") as cf:
-                    data = pickle.load(cf)
-                texts = data.get("texts", [])
-                sources = data.get("sources", [])
-                loaded = True
-            except Exception:
-                loaded = False
-        if not loaded:
-            with proc_path.open() as f:
-                for line in f:
-                    try:
-                        obj = json.loads(line)
-                    except Exception:
-                        continue
-                    q = obj.get("question", "")
-                    a = obj.get("answer", "")
-                    txt = f"Q: {q}\nA: {a}".strip()
-                    texts.append(txt)
-                    sources.append(obj.get("source", ""))
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                import pickle
-                with cache_path.open("wb") as cf:
-                    pickle.dump({"texts": texts, "sources": sources}, cf)
-            except Exception:
-                pass
-        if texts:
-            self._bm25 = BM25Retriever(texts)
-            self._raw_texts = texts
-            self._sources = sources
+        
+        def load_bm25_data():
+            """Load BM25 data and create retriever."""
+            cache_path = Path(settings.bm25_cache_path)
+            texts: List[str] = []
+            sources: List[str] = []
+            loaded = False
+            
+            if cache_path.exists():
+                try:
+                    import pickle
+                    with cache_path.open("rb") as cf:
+                        data = pickle.load(cf)
+                    texts = data.get("texts", [])
+                    sources = data.get("sources", [])
+                    loaded = True
+                except Exception:
+                    loaded = False
+            
+            if not loaded:
+                with proc_path.open() as f:
+                    for line in f:
+                        item = json.loads(line)
+                        texts.append(item["text"])
+                        sources.append(item.get("source", "unknown"))
+                
+                # Cache the data
+                try:
+                    import pickle
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    with cache_path.open("wb") as cf:
+                        pickle.dump({"texts": texts, "sources": sources}, cf)
+                except Exception:
+                    pass  # Cache write failed, but continue
+            
+            # Create BM25 retriever
+            if texts:
+                from src.architecture.retrievers import BM25Retriever
+                return BM25Retriever(texts), texts, sources
+            return None, [], []
+        
+        # Use component cache for BM25
+        cached_result = component_cache.get_or_load("bm25_data", load_bm25_data)
+        if cached_result:
+            self._bm25, self._raw_texts, self._sources = cached_result
+        
         self._bm25_ready = True
 
-    def _build_scored_context(self, question: str, dense_chunks: List[str], dense_sources: List[str]):
-        self._ensure_bm25()
-        bm25_scores: List[tuple[int, float]] = []
-        if self._bm25:
-            idxs = self._bm25.retrieve(question, k=max(20, settings.top_k * 4))
-            bm25_scores = [(i, 1.0 - (rank / (len(idxs) + 5))) for rank, i in enumerate(idxs)]
-        fuzzy_scores: List[tuple[int, float]] = []
-        if self._raw_texts:
-            sample = self._raw_texts[:500]
-            for i, txt in enumerate(sample):
-                fs = fuzzy_score(question, txt)
-                if fs > 0.65:
-                    fuzzy_scores.append((i, fs * 0.6))
-        scored_map: Dict[str, Dict[str, Any]] = {}
-        def add(text: str, src: str, score: float, method: str):
-            key = text[:180]
-            item = scored_map.setdefault(key, {"text": text, "source": src, "score": 0.0, "methods": set()})
-            item["score"] += score
-            item["methods"].add(method)
-        for t, s in zip(dense_chunks, dense_sources):
-            add(t, s, settings.fusion_dense_weight, "dense")
-        for i, sc in bm25_scores:
-            if 0 <= i < len(self._raw_texts):
-                add(self._raw_texts[i], self._sources[i], sc * settings.fusion_bm25_weight, "bm25")
-        for i, sc in fuzzy_scores:
-            if 0 <= i < len(self._raw_texts):
-                add(self._raw_texts[i], self._sources[i], sc * settings.fusion_fuzzy_weight, "fuzzy")
-        merged = list(scored_map.values())
-        merged.sort(key=lambda x: x["score"], reverse=True)
-        return merged
+    def answer_with_cache(self, query: str, top_k: int = None) -> OrchestratorResult:
+        """Generate an answer using intelligent caching for faster responses."""
+        # Check cache first
+        cached_query = query_cache.find_similar_cached_query(query)
+        if cached_query:
+            print("Cache hit! Using cached result for similar query.")
+            return OrchestratorResult(
+                answer=cached_query.result,
+                citations=[{"source": "cached", "score": 1.0, "methods": ["cache"]}],
+                safety={"level": "low_risk", "flags": [], "red_flags": [], "blocked": False},
+                debug={"cache_hit": True, "original_query": cached_query.query}
+            )
+        
+        # Generate fresh answer
+        start_time = time.time()
+        result = self.answer_parallel(query, top_k)
+        processing_time = time.time() - start_time
+        
+        # Cache the result for future use
+        try:
+            # Get query embedding for semantic matching
+            query_embedding = None
+            if hasattr(self.engine, 'embed_model'):
+                query_embedding = self.engine.embed_model.get_text_embedding(query)
+            
+            query_cache.cache_query_result(
+                query=query,
+                result=result.answer,
+                retrieval_results=result.citations,
+                query_embedding=query_embedding
+            )
+            print("Cached query result for future use.")
+        except Exception as e:
+            print(f"Warning: Could not cache result: {e}")
+        
+        # Add performance info to debug
+        result.debug["processing_time"] = processing_time
+        result.debug["cache_hit"] = False
+        
+        return result
 
-    def answer(self, question: str) -> OrchestratorResult:
-        safety = detect_safety(question)
-        qa = classify_and_expand(question)
-        expanded_q = question
-        if qa.expansions:
-            expanded_q += "\nHints: " + "; ".join(qa.expansions)
-        dense_res = self.engine.query(expanded_q, top_k=settings.top_k)
-        dense_chunks = dense_res["retrieved"]
-        dense_sources = dense_res["sources"]
-        merged = self._build_scored_context(question, dense_chunks, dense_sources)
-        context_blocks = [m["text"] for m in merged[: settings.top_k * 2]]  # more for reranker
-        # Optional cross-encoder reranking
-        if self._cross and context_blocks:
-            pairs = [(question, cb) for cb in context_blocks[: settings.cross_encoder_max]]
-            try:
-                ce_scores = self._cross.predict(pairs)
-                # Reweight top contexts
-                for i, sc in enumerate(ce_scores):
-                    for m in merged:
-                        if m["text"].startswith(context_blocks[i][:50]):
-                            m["score"] += float(sc) * settings.cross_encoder_weight
-                merged.sort(key=lambda x: x["score"], reverse=True)
-            except Exception:
-                pass
-        context_blocks = [m["text"] for m in merged[: settings.top_k]]
-        base_prompt = (
-            "You are a cautious, evidence-focused medical information assistant. "
-            "Answer only using the provided context. Do NOT fabricate or infer beyond context. "
-            "If context is insufficient, state uncertainty.\n\n" +
-            f"Question: {question}\n\nContext:\n" + "\n---\n".join(context_blocks) + "\n\nAnswer:"
-        )
-        raw_answer = self.engine.llm.complete(base_prompt).text
-        final_answer = apply_safety(raw_answer, safety)
-        citations = []
-        for m in merged[: settings.top_k]:
-            citations.append({
-                "source": m["source"],
-                "score": round(m["score"], 4),
-                "methods": sorted(m["methods"]),
-                "snippet": m["text"][:400],
+    def answer(self, query: str, top_k: int = None) -> OrchestratorResult:
+        """Generate an answer using hybrid retrieval and safety checks."""
+        top_k = top_k or settings.top_k
+        debug_info = {}
+        
+        # Step 1: Query analysis and expansion (lazy import)
+        from src.architecture.query_classifier import classify_and_expand_dict
+        expansion = classify_and_expand_dict(query)
+        debug_info["query_expansion"] = expansion
+        
+        # Step 2: Safety check (lazy import)
+        from src.architecture.safety import detect_safety, scrub_pii
+        safety_risk = detect_safety(query)
+        debug_info["safety_check"] = {
+            "level": safety_risk.level,
+            "flags": safety_risk.flags,
+            "red_flags": safety_risk.red_flags,
+            "blocked": safety_risk.blocked
+        }
+        
+        # If high risk, return early with safety message
+        if safety_risk.level == "high_risk":
+            return OrchestratorResult(
+                answer="I cannot provide information on this topic. Please consult a healthcare professional.",
+                citations=[],
+                safety={
+                    "level": safety_risk.level,
+                    "flags": safety_risk.flags,
+                    "red_flags": safety_risk.red_flags,
+                    "blocked": safety_risk.blocked
+                },
+                debug=debug_info
+            )
+        
+        # Step 3: Dense retrieval via RAG engine
+        dense_results = self.engine.retrieve(expansion["expanded_query"], top_k=top_k * 2)
+        debug_info["dense_results"] = len(dense_results)
+        
+        # Step 4: BM25 retrieval
+        self._ensure_bm25()
+        bm25_results = []
+        if self._bm25:
+            indices = self._bm25.retrieve(expansion["expanded_query"], k=top_k * 2)
+            for i, idx in enumerate(indices):
+                # Assign decreasing scores based on rank
+                score = 1.0 - (i / len(indices))  # Simple ranking score
+                bm25_results.append((idx, score))
+        
+        debug_info["bm25_results"] = len(bm25_results)
+        
+        # Step 5: Fuzzy matching for symptom queries
+        fuzzy_results = []
+        if expansion.get("intent") == "symptoms":
+            from src.architecture.retrievers import fuzzy_score
+            for i, text in enumerate(self._raw_texts):
+                score = fuzzy_score(expansion["expanded_query"], text)
+                if score > 0.3:  # threshold
+                    fuzzy_results.append((i, score))
+            fuzzy_results.sort(key=lambda x: x[1], reverse=True)
+            fuzzy_results = fuzzy_results[:top_k]
+        
+        debug_info["fuzzy_results"] = len(fuzzy_results)
+        
+        # Step 6: Fusion and deduplication
+        combined_items = []
+        
+        # Add dense results
+        for result in dense_results:
+            combined_items.append({
+                "text": result.text,
+                "source": result.metadata.get("source", "unknown"),
+                "dense_score": result.score,
+                "bm25_score": 0.0,
+                "fuzzy_score": 0.0,
+                "methods": ["dense"]
             })
+        
+        # Add BM25 results
+        for idx, score in bm25_results:
+            # Check if already in combined_items by text similarity
+            existing = None
+            for item in combined_items:
+                if item["text"][:100] == self._raw_texts[idx][:100]:  # rough dedup
+                    existing = item
+                    break
+            
+            if existing:
+                existing["bm25_score"] = score
+                existing["methods"].append("bm25")
+            else:
+                combined_items.append({
+                    "text": self._raw_texts[idx],
+                    "source": self._sources[idx] if idx < len(self._sources) else "unknown",
+                    "dense_score": 0.0,
+                    "bm25_score": score,
+                    "fuzzy_score": 0.0,
+                    "methods": ["bm25"]
+                })
+        
+        # Add fuzzy results
+        for idx, score in fuzzy_results:
+            existing = None
+            for item in combined_items:
+                if item["text"][:100] == self._raw_texts[idx][:100]:
+                    existing = item
+                    break
+            
+            if existing:
+                existing["fuzzy_score"] = score
+                existing["methods"].append("fuzzy")
+            else:
+                combined_items.append({
+                    "text": self._raw_texts[idx],
+                    "source": self._sources[idx] if idx < len(self._sources) else "unknown",
+                    "dense_score": 0.0,
+                    "bm25_score": 0.0,
+                    "fuzzy_score": score,
+                    "methods": ["fuzzy"]
+                })
+        
+        # Calculate fusion score
+        for item in combined_items:
+            item["fusion_score"] = (
+                item["dense_score"] * settings.fusion_dense_weight +
+                item["bm25_score"] * settings.fusion_bm25_weight +
+                item["fuzzy_score"] * settings.fusion_fuzzy_weight
+            )
+        
+        # Sort by fusion score
+        combined_items.sort(key=lambda x: x["fusion_score"], reverse=True)
+        
+        # Step 7: Cross-encoder reranking (if enabled)
+        cross_encoder = self._get_cross_encoder()
+        if cross_encoder and len(combined_items) > 1:
+            try:
+                pairs = [(query, item["text"]) for item in combined_items[:settings.cross_encoder_max]]
+                cross_scores = cross_encoder.predict(pairs)
+                for i, score in enumerate(cross_scores):
+                    if i < len(combined_items):
+                        combined_items[i]["cross_score"] = float(score)
+                        combined_items[i]["fusion_score"] = combined_items[i]["fusion_score"] * settings.cross_encoder_weight + float(score)
+                
+                combined_items.sort(key=lambda x: x["fusion_score"], reverse=True)
+                debug_info["cross_encoder_reranked"] = True
+            except Exception as e:
+                debug_info["cross_encoder_error"] = str(e)
+        
+        # Take top results
+        final_results = combined_items[:top_k]
+        debug_info["final_results"] = len(final_results)
+        
+        # Step 8: Generate context and answer
+        context_parts = []
+        for i, item in enumerate(final_results):
+            context_parts.append(f"[{i+1}] {item['text']}")
+        
+        context = "\\n\\n".join(context_parts)
+        
+        # Truncate context if too long
+        if len(context) > settings.max_context_tokens * 4:  # rough token estimate
+            context = context[:settings.max_context_tokens * 4]
+        
+        debug_info["context_length"] = len(context)
+        
+        # Generate answer using the engine's LLM
+        prompt = f"""You are a medical information assistant. Based on the provided medical documents, answer the user's question accurately and comprehensively.
+
+Context from medical sources:
+{context}
+
+Question: {query}
+
+Instructions:
+- Provide a clear, accurate answer based on the context
+- If the context doesn't contain enough information, say so
+- Include specific symptoms, stages, or recommendations when available
+- Always recommend consulting healthcare professionals for personal medical advice
+
+Answer:"""
+        
+        try:
+            response = self.engine.llm.complete(prompt)
+            answer = response.text.strip()
+        except Exception as e:
+            answer = f"Error generating answer: {str(e)}"
+        
+        # Step 9: Apply safety filtering
+        from src.architecture.safety import apply_safety
+        answer = apply_safety(answer, safety_risk)
+        answer = scrub_pii(answer)
+        
+        # Prepare citations
+        citations = []
+        for item in final_results:
+            citations.append({
+                "source": item["source"],
+                "score": item["fusion_score"],
+                "methods": item["methods"]
+            })
+        
         return OrchestratorResult(
-            answer=scrub_pii(final_answer),
+            answer=answer,
             citations=citations,
             safety={
-                "level": safety.level,
-                "flags": safety.flags,
-                "red_flags": safety.red_flags,
-                "blocked": safety.blocked,
+                "level": safety_risk.level,
+                "flags": safety_risk.flags,
+                "red_flags": safety_risk.red_flags,
+                "blocked": safety_risk.blocked
             },
-            debug={
-                "intents": qa.intents,
-                "expansions": qa.expansions,
-                "dense_used": len(dense_chunks),
-                "merged_candidates": len(merged),
+            debug=debug_info
+        )
+    
+    def answer_parallel(self, query: str, top_k: int = None) -> OrchestratorResult:
+        """Generate an answer using parallel hybrid retrieval."""
+        top_k = top_k or settings.top_k
+        debug_info = {}
+        
+        # Step 1: Query analysis and expansion (lazy import)
+        from src.architecture.query_classifier import classify_and_expand_dict
+        expansion = classify_and_expand_dict(query)
+        debug_info["query_expansion"] = expansion
+        
+        # Step 2: Safety check (lazy import)
+        from src.architecture.safety import detect_safety, scrub_pii
+        safety_risk = detect_safety(query)
+        debug_info["safety_check"] = {
+            "level": safety_risk.level,
+            "flags": safety_risk.flags,
+            "red_flags": safety_risk.red_flags,
+            "blocked": safety_risk.blocked
+        }
+        
+        # If high risk, return early with safety message
+        if safety_risk.level == "high_risk":
+            return OrchestratorResult(
+                answer="I cannot provide information on this topic. Please consult a healthcare professional.",
+                citations=[],
+                safety={
+                    "level": safety_risk.level,
+                    "flags": safety_risk.flags,
+                    "red_flags": safety_risk.red_flags,
+                    "blocked": safety_risk.blocked
+                },
+                debug=debug_info
+            )
+        
+        # Step 3: Parallel hybrid retrieval
+        from src.parallel_retrieval import ParallelRetriever
+        parallel_retriever = ParallelRetriever(self)
+        
+        retrieval_results = parallel_retriever.parallel_hybrid_retrieval(
+            expansion["expanded_query"], top_k, expansion.get("intent", "general")
+        )
+        
+        debug_info.update({
+            "parallel_retrieval_time": retrieval_results["retrieval_time"],
+            "dense_results": retrieval_results["dense_count"],
+            "bm25_results": retrieval_results["bm25_count"],
+            "fuzzy_results": retrieval_results["fuzzy_count"]
+        })
+        
+        # Process results and generate answer
+        dense_results = retrieval_results["dense_results"]
+        bm25_results = retrieval_results["bm25_results"]
+        fuzzy_results = retrieval_results["fuzzy_results"]
+        
+        # Simple fusion for parallel results
+        combined_items = []
+        
+        # Add dense results
+        for result in dense_results:
+            combined_items.append({
+                "text": result.text,
+                "source": result.metadata.get("source", "unknown"),
+                "score": result.score,
+                "methods": ["dense"]
+            })
+        
+        # Add top BM25 results (simplified)
+        for i, (idx, _) in enumerate(bm25_results[:top_k]):
+            if idx < len(self._raw_texts):
+                score = 1.0 - (i / len(bm25_results)) if bm25_results else 0
+                combined_items.append({
+                    "text": self._raw_texts[idx],
+                    "source": self._sources[idx] if idx < len(self._sources) else "unknown",
+                    "score": score,
+                    "methods": ["bm25"]
+                })
+        
+        # Sort and take top results
+        combined_items.sort(key=lambda x: x["score"], reverse=True)
+        final_results = combined_items[:top_k]
+        
+        # Generate context
+        context_parts = [f"[{i+1}] {item['text']}" for i, item in enumerate(final_results)]
+        context = "\\n\\n".join(context_parts)
+        
+        if len(context) > settings.max_context_tokens * 4:
+            context = context[:settings.max_context_tokens * 4]
+        
+        debug_info["context_length"] = len(context)
+        
+        # Generate answer
+        prompt = f"""You are a medical information assistant. Based on the provided medical documents, answer the user's question accurately and comprehensively.
+
+Context from medical sources:
+{context}
+
+Question: {query}
+
+Instructions:
+- Provide a clear, accurate answer based on the context
+- If the context doesn't contain enough information, say so
+- Include specific symptoms, stages, or recommendations when available
+- Always recommend consulting healthcare professionals for personal medical advice
+
+Answer:"""
+        
+        try:
+            response = self.engine.llm.complete(prompt)
+            answer = response.text.strip()
+        except Exception as e:
+            answer = f"Error generating answer: {str(e)}"
+        
+        # Apply safety filtering
+        from src.architecture.safety import apply_safety
+        answer = apply_safety(answer, safety_risk)
+        answer = scrub_pii(answer)
+        
+        # Prepare citations
+        citations = []
+        for item in final_results:
+            citations.append({
+                "source": item["source"],
+                "score": item["score"],
+                "methods": item["methods"]
+            })
+        
+        return OrchestratorResult(
+            answer=answer,
+            citations=citations,
+            safety={
+                "level": safety_risk.level,
+                "flags": safety_risk.flags,
+                "red_flags": safety_risk.red_flags,
+                "blocked": safety_risk.blocked
             },
+            debug=debug_info
         )

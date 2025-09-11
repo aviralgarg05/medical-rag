@@ -1,13 +1,7 @@
-from typing import List, Dict
+from typing import List, Dict, Optional, Any
 from pathlib import Path
 import re
-
-from llama_index.core import Document, VectorStoreIndex, StorageContext, Settings
-from llama_index.core.node_parser import SentenceSplitter
-from llama_index.embeddings.gemini import GeminiEmbedding
-from llama_index.llms.gemini import Gemini
-from llama_index.vector_stores.chroma import ChromaVectorStore
-import chromadb
+import time
 
 from src.config import settings
 
@@ -19,165 +13,140 @@ def _sanitize(name: str) -> str:
 class RAGEngine:
     def __init__(self, persist_dir: str | Path | None = None):
         self.persist_dir = str(persist_dir or settings.chroma_dir)
-
-        # LLM and Embeddings
-        self.llm = Gemini(model=settings.gemini_model, api_key=settings.gemini_api_key)
-        self.embed_model = GeminiEmbedding(
-            model_name=settings.gemini_embed_model,
-            api_key=settings.gemini_api_key,
-        )
-        Settings.llm = self.llm
-        Settings.embed_model = self.embed_model
-        # Slightly smaller chunks to capture symptom lists better
-        self.splitter = SentenceSplitter(chunk_size=500, chunk_overlap=80)
-
-        # Vector store client
-        self.client = chromadb.PersistentClient(path=self.persist_dir)
+        
+        # Lazy loading - initialize these when needed
+        self._llm: Optional[Any] = None
+        self._embed_model: Optional[Any] = None
+        self._splitter: Optional[Any] = None
+        self._client: Optional[Any] = None
+        self._collection: Optional[Any] = None
+        self._storage_context: Optional[Any] = None
+        self._index: Optional[Any] = None
+        
         self.collection_name = f"medical_faqs__{_sanitize(settings.gemini_embed_model)}"
-        self.collection = self.client.get_or_create_collection(name=self.collection_name)
-        vector_store = ChromaVectorStore(chroma_collection=self.collection)
-
-        self.storage_context = StorageContext.from_defaults(vector_store=vector_store)
-        self.index = None
+    
+    @property
+    def llm(self):
+        """Lazy load the LLM."""
+        if self._llm is None:
+            from llama_index.llms.gemini import Gemini
+            self._llm = Gemini(model=settings.gemini_model, api_key=settings.gemini_api_key)
+            # Set global LLM
+            from llama_index.core import Settings
+            Settings.llm = self._llm
+        return self._llm
+    
+    @property
+    def embed_model(self):
+        """Lazy load the embedding model."""
+        if self._embed_model is None:
+            from llama_index.embeddings.gemini import GeminiEmbedding
+            self._embed_model = GeminiEmbedding(
+                model_name=settings.gemini_embed_model,
+                api_key=settings.gemini_api_key,
+            )
+            # Set global embedding model
+            from llama_index.core import Settings
+            Settings.embed_model = self._embed_model
+        return self._embed_model
+    
+    def warmup_embedding_model(self):
+        """Warm up the embedding model with a dummy query."""
+        try:
+            print("Warming up embedding model...")
+            start_time = time.time()
+            # Trigger model loading with a simple query
+            _ = self.embed_model.get_text_embedding("test medical query")
+            warmup_time = time.time() - start_time
+            print(f"Embedding model warmed up in {warmup_time:.3f}s")
+        except Exception as e:
+            print(f"Warning: Could not warm up embedding model: {e}")
+    
+    @property
+    def splitter(self):
+        """Lazy load the text splitter."""
+        if self._splitter is None:
+            from llama_index.core.node_parser import SentenceSplitter
+            self._splitter = SentenceSplitter(chunk_size=500, chunk_overlap=80)
+        return self._splitter
+    
+    @property
+    def client(self):
+        """Lazy load ChromaDB client."""
+        if self._client is None:
+            import chromadb
+            self._client = chromadb.PersistentClient(path=self.persist_dir)
+        return self._client
+    
+    @property
+    def collection(self):
+        """Lazy load ChromaDB collection."""
+        if self._collection is None:
+            self._collection = self.client.get_or_create_collection(name=self.collection_name)
+        return self._collection
+    
+    @property
+    def storage_context(self):
+        """Lazy load storage context."""
+        if self._storage_context is None:
+            from llama_index.vector_stores.chroma import ChromaVectorStore
+            from llama_index.core import StorageContext
+            vector_store = ChromaVectorStore(chroma_collection=self.collection)
+            self._storage_context = StorageContext.from_defaults(vector_store=vector_store)
+        return self._storage_context
+    
+    @property
+    def index(self):
+        """Lazy load the vector index."""
+        if self._index is None:
+            from llama_index.core import VectorStoreIndex
+            # Trigger lazy loading of embed_model first
+            _ = self.embed_model
+            self._index = VectorStoreIndex.from_vector_store(
+                self.storage_context.vector_store, 
+                storage_context=self.storage_context
+            )
+        return self._index
 
     def reset_index(self):
+        """Clear the vector store and reset index."""
         try:
-            self.client.delete_collection(self.collection_name)
+            self.client.delete_collection(name=self.collection_name)
         except Exception:
             pass
-        self.collection = self.client.get_or_create_collection(name=self.collection_name)
-        vector_store = ChromaVectorStore(chroma_collection=self.collection)
-        self.storage_context = StorageContext.from_defaults(vector_store=vector_store)
-        self.index = None
+        self._collection = None
+        self._storage_context = None
+        self._index = None
 
-    def build_or_load(self, items: List[Dict]):
-        if not items:
-            raise ValueError("No items to index.")
+    def build_or_load(self, items: List[Dict[str, str]]):
+        """Build the index from items or load existing."""
+        from llama_index.core import Document
+        
         docs = []
-        for it in items:
-            question = it.get("question", "").strip()
-            answer = it.get("answer", "").strip()
-            source = it.get("source", "")
-            did = it.get("id", "")
-            if not question or not answer:
-                continue
-            # Combined, question-only, and answer-only to improve term match
-            docs.append(Document(text=f"Q: {question}\nA: {answer}", metadata={"source": source, "id": did}))
-            docs.append(Document(text=f"Q: {question}", metadata={"source": source, "id": f"{did}#q"}))
-            docs.append(Document(text=f"A: {answer}", metadata={"source": source, "id": f"{did}#a"}))
-        nodes = self.splitter.get_nodes_from_documents(docs)
-        # Create an index backed by the existing vector store and upsert nodes
-        self.index = VectorStoreIndex.from_vector_store(
-            vector_store=self.storage_context.vector_store,
-            storage_context=self.storage_context,
-        )
-        self.index.insert_nodes(nodes)
-
-    def _expand_query(self, q: str) -> str:
-        # Lightweight expansion for common intents
-        expansions = []
-        qlow = q.lower()
-        if any(k in qlow for k in ["symptom", "sign", "early sign", "warning"]):
-            expansions.append("symptoms signs early warning common typical")
-        if any(k in qlow for k in ["cold", "flu", "influenza", "fever", "cough"]):
-            expansions.append("cold flu influenza fever cough runny nose sore throat congestion")
-        if "diabetes" in qlow:
-            expansions.append("diabetes high blood sugar hyperglycemia type 1 type 2 frequent urination thirst fatigue blurry vision weight loss")
-        if expansions:
-            return q + "\nQuery hints: " + "; ".join(expansions)
-        return q
-
-    def _bm25_fallback(self, q: str, limit: int = 50) -> List[Dict]:
-        # Simple keyword scan over stored nodes' texts via retriever (broad top_k, then re-rank by keyword hit count)
-        broad_k = max(limit, settings.top_k * 10)
-        base_retriever = self.index.as_retriever(similarity_top_k=broad_k)
-        nodes = base_retriever.retrieve(q)
-        terms = [t for t in re.findall(r"\w+", q.lower()) if len(t) > 2]
-
-        def score(txt: str) -> int:
-            ltxt = txt.lower()
-            return sum(ltxt.count(t) for t in terms)
-
-        ranked = sorted(nodes, key=lambda n: score(n.get_text()), reverse=True)
-        return ranked[: settings.top_k]
-
-    def _keyword_candidates_all(self, q: str, top_n: int = 40) -> List[Dict]:
-        # Naive scan over processed JSONL to ensure recall even if vectors miss
-        from pathlib import Path
-        import json
-        path = Path("data/processed/faq.jsonl")
-        if not path.exists():
-            return []
-        terms = [t for t in re.findall(r"\w+", q.lower()) if len(t) > 2]
-        scored = []
-        with path.open() as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                qv = str(obj.get("question", ""))
-                av = str(obj.get("answer", ""))
-                src = str(obj.get("source", ""))
-                text = f"Q: {qv}\nA: {av}"
-                lt = text.lower()
-                s = sum(lt.count(t) for t in terms)
-                if s > 0:
-                    scored.append((s, text, src))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        out = []
-        for _, txt, src in scored[:top_n]:
-            # emulate a node-like dict with get_text and metadata
-            out.append(type("_N", (), {"get_text": lambda self, t=txt: t, "metadata": {"source": src}})())
-        return out
-
-    def query(self, question: str, top_k: int | None = None) -> Dict:
-        if self.index is None:
-            # lazy load an existing index if present
-            self.index = VectorStoreIndex.from_vector_store(
-                vector_store=self.storage_context.vector_store,
-                storage_context=self.storage_context,
+        for item in items:
+            doc = Document(
+                text=item["text"],
+                metadata={"source": item.get("source", "unknown")}
             )
-        k = top_k or settings.top_k
+            docs.append(doc)
 
-        # Query expansion + retrieve (wider top_k to improve recall)
-        qx = self._expand_query(question)
-        retriever = self.index.as_retriever(similarity_top_k=max(k * 3, 12))
-        vec_nodes = retriever.retrieve(qx)
-
-        # If weak signal, try BM25-ish fallback re-rank
-        bm_nodes = []
-        if len(vec_nodes) < k or (vec_nodes and getattr(vec_nodes[0], "score", None) is not None and vec_nodes[0].score < 0.3):
-            bm_nodes = self._bm25_fallback(question, limit=max(40, k * 8))
-        kw_nodes = self._keyword_candidates_all(question, top_n=max(40, k * 8))
-
-        # Reciprocal Rank Fusion across sources
-        fused = []
-        rank_map = {}
-        def add_rank(nodes_list, weight=1.0):
-            for r, n in enumerate(nodes_list, start=1):
-                key = n.get_text()[:200]  # heuristic key
-                rank_map.setdefault(key, {"node": n, "score": 0.0})
-                rank_map[key]["score"] += weight * (1.0 / (r + 60.0))
-        add_rank(vec_nodes, weight=1.0)
-        add_rank(bm_nodes, weight=0.8)
-        add_rank(kw_nodes, weight=0.7)
-        fused = sorted(rank_map.values(), key=lambda x: x["score"], reverse=True)
-        nodes = [x["node"] for x in fused[:k]] or vec_nodes[:k]
-        context_texts = [n.get_text() for n in nodes]
-        sources = [n.metadata.get("source", "") for n in nodes]
-
-        prompt = (
-            "You are a helpful medical information assistant. Answer based only on the provided context.\n"
-            "If the answer is unclear or potentially harmful, say you are not sure and recommend consulting a clinician.\n"
-            "Add a brief medical disclaimer at the end.\n\n"
-            f"Question: {question}\n\n"
-            "Context:\n" + "\n---\n".join(context_texts) + "\n\n"
-            "Answer:"
+        # Process documents with lazy-loaded splitter
+        nodes = self.splitter.get_nodes_from_documents(docs)
+        
+        # Create index with lazy-loaded components
+        from llama_index.core import VectorStoreIndex
+        self._index = VectorStoreIndex(
+            nodes, 
+            storage_context=self.storage_context
         )
-        response = self.llm.complete(prompt)
-        return {
-            "answer": response.text,
-            "sources": sources,
-            "retrieved": context_texts,
-        }
+
+    def retrieve(self, query: str, top_k: int = 4):
+        """Retrieve relevant documents for a query."""
+        retriever = self.index.as_retriever(similarity_top_k=top_k)
+        return retriever.retrieve(query)
+
+    def query(self, query: str, top_k: int = 4) -> str:
+        """Query the index and return a generated response."""
+        query_engine = self.index.as_query_engine(similarity_top_k=top_k)
+        response = query_engine.query(query)
+        return str(response)

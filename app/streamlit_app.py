@@ -1,32 +1,61 @@
 import streamlit as st
-from src.config import settings
-from src.faq_datasets import ensure_dirs, try_load_hf_medquad, save_processed
+import sys
 from pathlib import Path
-import json
-from src.orchestrator import MedicalRAGOrchestrator
+
+# Add the parent directory to the Python path
+sys.path.append(str(Path(__file__).parent.parent))
+
+# Lazy imports - only load heavy modules when needed
+@st.cache_resource
+def get_orchestrator():
+    """Lazy loading for the orchestrator to reduce startup time."""
+    from src.orchestrator import MedicalRAGOrchestrator
+    orchestrator = MedicalRAGOrchestrator()
+    # Pre-warm components for faster first query
+    orchestrator.prewarm_components()
+    return orchestrator
+
+@st.cache_data
+def get_config():
+    """Lazy loading for configuration."""
+    from src.config import settings
+    return settings
+
+@st.cache_data
+def get_faq_functions():
+    """Lazy loading for FAQ dataset functions."""
+    from src.faq_datasets import ensure_dirs, try_load_hf_medquad, save_processed
+    return {
+        'ensure_dirs': ensure_dirs,
+        'try_load_hf_medquad': try_load_hf_medquad,
+        'save_processed': save_processed
+    }
 
 st.set_page_config(page_title="Medical RAG Assistant", page_icon="🩺", layout="wide")
 
 st.title("🩺 Medical RAG Assistant")
 st.caption("Educational demo only — not medical advice. Consult a healthcare professional.")
 
-if not settings.gemini_api_key:
+# Lazy load config only when needed
+config = get_config()
+if not config.gemini_api_key:
     st.error("Missing GEMINI_API_KEY. Set it in your .env file.")
-
-orchestrator = MedicalRAGOrchestrator()
+    st.stop()
 
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 
 with st.sidebar:
     st.header("Settings")
-    top_k = st.slider("Top K", 1, 10, settings.top_k)
+    top_k = st.slider("Top K", 1, 10, config.top_k)
     show_debug = st.checkbox("Show debug", value=False)
     if st.button("Reload dense index"):
         st.session_state["force_reload"] = True
     if st.button("Rebuild index (reset)"):
+        orchestrator = get_orchestrator()
         engine = orchestrator.engine
         try:
+            import json
             items = []
             path = Path("data/processed/faq.jsonl")
             if path.exists():
@@ -41,12 +70,15 @@ with st.sidebar:
             st.error(f"Reset error: {e}")
     if st.button("Download web dataset (MedQuAD) & Rebuild"):
         try:
-            ensure_dirs()
-            df = try_load_hf_medquad()
+            faq_funcs = get_faq_functions()
+            orchestrator = get_orchestrator()
+            faq_funcs['ensure_dirs']()
+            df = faq_funcs['try_load_hf_medquad']()
             if df is None or df.empty:
                 st.error("Failed to download dataset from web.")
             else:
-                out = save_processed(df)
+                import json
+                out = faq_funcs['save_processed'](df)
                 items = []
                 with open(out) as f:
                     for line in f:
@@ -61,7 +93,17 @@ query = st.text_input("Ask a medical question:", placeholder="What are the early
 
 if st.button("Ask") and query.strip():
     try:
-        res = orchestrator.answer(query)
+        orchestrator = get_orchestrator()
+        
+        # Create placeholder for streaming response
+        response_placeholder = st.empty()
+        response_placeholder.markdown("Thinking...")
+        
+        # Use cached method for faster responses
+        res = orchestrator.answer_with_cache(query)
+        
+        # Display the final result with streaming effect
+        response_placeholder.markdown("Complete!")
         st.session_state.chat_history.append((query, res))
     except Exception as e:
         st.error(f"Error: {e}")
