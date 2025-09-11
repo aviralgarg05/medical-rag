@@ -9,6 +9,7 @@ from src.rag_engine import RAGEngine  # reuse existing vector setup
 from src.architecture.query_classifier import classify_and_expand
 from src.architecture.safety import detect_safety, apply_safety, scrub_pii
 from src.architecture.retrievers import BM25Retriever, fuzzy_score
+from sentence_transformers import CrossEncoder
 
 from src.config import settings
 
@@ -27,6 +28,12 @@ class MedicalRAGOrchestrator:
         self._bm25 = None
         self._raw_texts: List[str] = []
         self._sources: List[str] = []
+        self._cross: CrossEncoder | None = None
+        if settings.enable_cross_encoder == "1":
+            try:
+                self._cross = CrossEncoder(settings.cross_encoder_model, trust_remote_code=True)
+            except Exception:
+                self._cross = None
 
     def _ensure_bm25(self):
         if self._bm25_ready:
@@ -35,19 +42,39 @@ class MedicalRAGOrchestrator:
         if not proc_path.exists():
             self._bm25_ready = True
             return
+        cache_path = Path(settings.bm25_cache_path)
         texts: List[str] = []
         sources: List[str] = []
-        with proc_path.open() as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                q = obj.get("question", "")
-                a = obj.get("answer", "")
-                txt = f"Q: {q}\nA: {a}".strip()
-                texts.append(txt)
-                sources.append(obj.get("source", ""))
+        loaded = False
+        if cache_path.exists():
+            try:
+                import pickle
+                with cache_path.open("rb") as cf:
+                    data = pickle.load(cf)
+                texts = data.get("texts", [])
+                sources = data.get("sources", [])
+                loaded = True
+            except Exception:
+                loaded = False
+        if not loaded:
+            with proc_path.open() as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    q = obj.get("question", "")
+                    a = obj.get("answer", "")
+                    txt = f"Q: {q}\nA: {a}".strip()
+                    texts.append(txt)
+                    sources.append(obj.get("source", ""))
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                import pickle
+                with cache_path.open("wb") as cf:
+                    pickle.dump({"texts": texts, "sources": sources}, cf)
+            except Exception:
+                pass
         if texts:
             self._bm25 = BM25Retriever(texts)
             self._raw_texts = texts
@@ -74,13 +101,13 @@ class MedicalRAGOrchestrator:
             item["score"] += score
             item["methods"].add(method)
         for t, s in zip(dense_chunks, dense_sources):
-            add(t, s, 1.0, "dense")
+            add(t, s, settings.fusion_dense_weight, "dense")
         for i, sc in bm25_scores:
             if 0 <= i < len(self._raw_texts):
-                add(self._raw_texts[i], self._sources[i], sc, "bm25")
+                add(self._raw_texts[i], self._sources[i], sc * settings.fusion_bm25_weight, "bm25")
         for i, sc in fuzzy_scores:
             if 0 <= i < len(self._raw_texts):
-                add(self._raw_texts[i], self._sources[i], sc, "fuzzy")
+                add(self._raw_texts[i], self._sources[i], sc * settings.fusion_fuzzy_weight, "fuzzy")
         merged = list(scored_map.values())
         merged.sort(key=lambda x: x["score"], reverse=True)
         return merged
@@ -95,6 +122,20 @@ class MedicalRAGOrchestrator:
         dense_chunks = dense_res["retrieved"]
         dense_sources = dense_res["sources"]
         merged = self._build_scored_context(question, dense_chunks, dense_sources)
+        context_blocks = [m["text"] for m in merged[: settings.top_k * 2]]  # more for reranker
+        # Optional cross-encoder reranking
+        if self._cross and context_blocks:
+            pairs = [(question, cb) for cb in context_blocks[: settings.cross_encoder_max]]
+            try:
+                ce_scores = self._cross.predict(pairs)
+                # Reweight top contexts
+                for i, sc in enumerate(ce_scores):
+                    for m in merged:
+                        if m["text"].startswith(context_blocks[i][:50]):
+                            m["score"] += float(sc) * settings.cross_encoder_weight
+                merged.sort(key=lambda x: x["score"], reverse=True)
+            except Exception:
+                pass
         context_blocks = [m["text"] for m in merged[: settings.top_k]]
         base_prompt = (
             "You are a cautious, evidence-focused medical information assistant. "
